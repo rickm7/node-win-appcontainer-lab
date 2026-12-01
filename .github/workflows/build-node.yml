@@ -11,7 +11,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'rickm7/node-win-appcontainer-lab' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     timeout-minutes: 330
     defaults:
       run:
@@ -28,8 +28,8 @@ jobs:
         run: |
           if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected an x64 runner' }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -version '[17.14,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Llvm.Clang Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -format json | ConvertFrom-Json
-          if (!$vs) { throw 'VS 2022 17.14 with x64 tools and ClangCL is required' }
+          $vs = & $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Llvm.Clang Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -format json | ConvertFrom-Json
+          if (!$vs) { throw 'VS 2026 with x64 tools and ClangCL is required' }
           $clang = Join-Path $vs.installationPath 'VC/Tools/Llvm/x64/bin/clang-cl.exe'
           $tools = [ordered]@{
             image = $env:ImageOS
@@ -80,7 +80,7 @@ jobs:
         working-directory: src
         run: |
           # Release is the default configuration in vcbuild.bat at NODE_REV.
-          & .\vcbuild.bat x64 vs2022 clang-cl
+          & .\vcbuild.bat x64 vs2026 clang-cl
           if ($LASTEXITCODE -ne 0 -or !(Test-Path Release/node.exe)) { throw "vcbuild failed ($LASTEXITCODE)" }
 
       - name: Test Release binary and record provenance
@@ -123,7 +123,7 @@ jobs:
             beforeSha256 = $env:ORIGINAL_HASH
             afterSha256 = $env:PATCHED_HASH
             nasmZipSha256 = $env:NASM_HASH
-            build = 'vcbuild.bat x64 vs2022 clang-cl (Release)'
+            build = 'vcbuild.bat x64 vs2026 clang-cl (Release)'
             tools = Get-Content -Raw "$env:RUNNER_TEMP/tools.json" | ConvertFrom-Json
             binary = $info
             binarySha256 = $digest
