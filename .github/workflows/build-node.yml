@@ -80,6 +80,11 @@ jobs:
         working-directory: src
         run: |
           # Release is the default configuration in vcbuild.bat at NODE_REV.
+          # Link the SDK imports used by Rust std in the V8 snapshot generator.
+          $sdkLib = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/Lib/*/um/x64/Synchronization.lib" |
+            Sort-Object { [version]$_.Directory.Parent.Parent.Name } -Descending | Select-Object -First 1
+          if (!$sdkLib) { throw 'Synchronization.lib missing from Windows SDK' }
+          $env:_LINK_ = '/DEFAULTLIB:"' + $sdkLib.FullName + '"'
           & .\vcbuild.bat x64 vs2026 clang-cl
           if ($LASTEXITCODE -ne 0 -or !(Test-Path Release/node.exe)) { throw "vcbuild failed ($LASTEXITCODE)" }
 
@@ -123,7 +128,7 @@ jobs:
             beforeSha256 = $env:ORIGINAL_HASH
             afterSha256 = $env:PATCHED_HASH
             nasmZipSha256 = $env:NASM_HASH
-            build = 'vcbuild.bat x64 vs2026 clang-cl (Release)'
+            build = 'vcbuild.bat x64 vs2026 clang-cl (Release, SDK Synchronization.lib)'
             tools = Get-Content -Raw "$env:RUNNER_TEMP/tools.json" | ConvertFrom-Json
             binary = $info
             binarySha256 = $digest
