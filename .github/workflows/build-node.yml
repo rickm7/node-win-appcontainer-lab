@@ -1,0 +1,144 @@
+name: Experimental Node Windows x64
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: experimental-node-win-x64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'rickm7/node-win-appcontainer-lab' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      NODE_REV: e9c277643b0249c50f6e6de5413be8a88ea11b6a
+      UV_REV: 2cadaa40167050baf7c6905ac897e6fb57afb2c6
+      PATCH_HASH: 69C9776D5D93346620E71019AD8931E949427D06D4DCA1213F3F517AF9027327
+      ORIGINAL_HASH: A712502B4BC71AD994E1C639FCBA386AC1748AB8DCB693038D0203DBDBFE107A
+      PATCHED_HASH: 6375FA10B714E4E0E0B76FA58E33E936E1AD3D70DDF5B44B325BAF2EE20AAFB0
+      NASM_HASH: 3EE4782247BCB874378D02F7EAB4E294A84D3D15F3F6EE2DE2F47A46AA7226E6
+    steps:
+      - name: Check Windows x64 tools and prepare NASM
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected an x64 runner' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.14,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Llvm.Clang Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset -format json | ConvertFrom-Json
+          if (!$vs) { throw 'VS 2022 17.14 with x64 tools and ClangCL is required' }
+          $clang = Join-Path $vs.installationPath 'VC/Tools/Llvm/x64/bin/clang-cl.exe'
+          $tools = [ordered]@{
+            image = $env:ImageOS
+            imageVersion = $env:ImageVersion
+            vs = $vs.installationVersion
+            clang = (& $clang --version | Select-Object -First 1)
+            msbuild = (& (Join-Path $vs.installationPath 'MSBuild/Current/Bin/MSBuild.exe') -nologo -version | Select-Object -Last 1)
+            python = (& python --version)
+            rust = (& rustc -vV) -join "`n"
+            cargo = (& cargo --version)
+            git = (& git --version)
+            sdkInstalled = @(Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/Include" -Directory | Select-Object -ExpandProperty Name)
+            initialFreeGiB = [math]::Round((Get-PSDrive (Get-Item .).PSDrive.Name).Free / 1GB, 1)
+          }
+          if ($tools.rust -notmatch 'host: x86_64-pc-windows-msvc' -or !$tools.sdkInstalled) { throw 'Missing MSVC Rust toolchain or SDK' }
+          $zip = Join-Path $env:RUNNER_TEMP nasm.zip
+          Invoke-WebRequest https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne $env:NASM_HASH) { throw 'NASM digest mismatch' }
+          $dest = Join-Path $env:RUNNER_TEMP asm
+          Expand-Archive $zip $dest
+          $bin = Join-Path $dest 'nasm-2.16.03'
+          $bin >> $env:GITHUB_PATH
+          $tools.nasm = (& (Join-Path $bin nasm.exe) -v)
+          $tools | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/tools.json"
+
+      - name: Fetch pinned public sources and verify the single change
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init -q src
+          Set-Location src
+          git config core.autocrlf false
+          git config core.longpaths true
+          git config core.symlinks true
+          git remote add origin https://github.com/nodejs/node.git
+          git fetch --no-tags --depth=1 origin $env:NODE_REV
+          git checkout -q --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:NODE_REV) { throw 'Node revision mismatch' }
+          $patch = Join-Path $env:RUNNER_TEMP libuv.patch
+          Invoke-WebRequest "https://github.com/libuv/libuv/commit/$env:UV_REV.patch" -OutFile $patch
+          $file = 'deps/uv/src/win/pipe.c'
+          if ((Get-FileHash $patch).Hash -ne $env:PATCH_HASH -or (Get-FileHash $file).Hash -ne $env:ORIGINAL_HASH) { throw 'Unexpected patch or input' }
+          git apply --check --directory=deps/uv "--include=$file" $patch
+          git apply --directory=deps/uv "--include=$file" $patch
+          if (((git diff --name-only) -join "`n") -cne $file -or (Get-FileHash $file).Hash -ne $env:PATCHED_HASH) { throw 'Unexpected patched tree' }
+          git diff --check
+
+      - name: Compile x64 Release with the Visual Studio Clang toolset
+        working-directory: src
+        run: |
+          # Release is the default configuration in vcbuild.bat at NODE_REV.
+          & .\vcbuild.bat x64 vs2022 clang-cl
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path Release/node.exe)) { throw "vcbuild failed ($LASTEXITCODE)" }
+
+      - name: Test Release binary and record provenance
+        working-directory: src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $node = (Resolve-Path Release/node.exe).Path
+          $info = & $node -p 'JSON.stringify({platform:process.platform,arch:process.arch,versions:process.versions})' | ConvertFrom-Json
+          if ($info.platform -ne 'win32' -or $info.arch -ne 'x64' -or $info.versions.node -ne '26.13.1' -or $info.versions.uv -ne '1.52.1') { throw 'Unexpected build identity' }
+          $tests = @('test-child-process-stdio.js','test-child-process-stdio-overlapped.js','test-child-process-fork-stdio.js')
+          foreach ($test in $tests) { & $node "test/parallel/$test" }
+          $smoke = @'
+          const assert = require('node:assert/strict');
+          const {spawn} = require('node:child_process');
+          const child = spawn(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], {stdio:['pipe','pipe','pipe']});
+          const timer = setTimeout(() => { child.kill(); process.exitCode = 1; }, 10000);
+          let out = '', err = '';
+          child.stdout.on('data', chunk => { out += chunk; });
+          child.stderr.on('data', chunk => { err += chunk; });
+          child.on('close', (code, signal) => {
+            clearTimeout(timer);
+            assert.equal(code, 0); assert.equal(signal, null);
+            assert.equal(out, 'pipe-roundtrip'); assert.equal(err, '');
+          });
+          child.stdin.end('pipe-roundtrip');
+          '@
+          $smoke | & $node -
+          $pkg = New-Item -ItemType Directory ../artifact
+          Copy-Item $node $pkg
+          Copy-Item LICENSE $pkg
+          $digest = (Get-FileHash "$pkg/node.exe").Hash.ToLowerInvariant()
+          "$digest  node.exe" | Set-Content "$pkg/SHA256SUMS" -Encoding ascii
+          [ordered]@{
+            experimental = $true
+            source = 'https://github.com/nodejs/node'
+            nodeRevision = $env:NODE_REV
+            upstreamCommit = "https://github.com/libuv/libuv/commit/$env:UV_REV"
+            patchSha256 = $env:PATCH_HASH
+            appliedPath = 'deps/uv/src/win/pipe.c'
+            beforeSha256 = $env:ORIGINAL_HASH
+            afterSha256 = $env:PATCHED_HASH
+            nasmZipSha256 = $env:NASM_HASH
+            build = 'vcbuild.bat x64 vs2022 clang-cl (Release)'
+            tools = Get-Content -Raw "$env:RUNNER_TEMP/tools.json" | ConvertFrom-Json
+            binary = $info
+            binarySha256 = $digest
+            binaryBytes = (Get-Item $node).Length
+            testsPassed = $tests + 'stdio pipe round trip (desktop runner)'
+            workflowRevision = $env:GITHUB_WORKFLOW_SHA
+            run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            attempt = $env:GITHUB_RUN_ATTEMPT
+          } | ConvertTo-Json -Depth 6 | Set-Content "$pkg/provenance.json"
+          "node.exe SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Retain verified output for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: node-26.13.1-win-x64-uv5181-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 1
